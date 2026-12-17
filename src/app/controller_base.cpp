@@ -362,15 +362,18 @@ void Arx5ControllerBase::check_joint_state_sanity_()
         }
     }
     // Gripper should be around 0~robot_config_.gripper_width
-    double gripper_width_tolerance = robot_config_.gripper_width * 0.02; // 2% of gripper width
-
-    if (joint_state_.gripper_pos < -gripper_width_tolerance ||
-        joint_state_.gripper_pos > robot_config_.gripper_width + gripper_width_tolerance)
+    if (robot_config_.has_gripper())
     {
-        logger_->warn("Gripper position out of range: got {:.3f} but should be in 0~{:.3f} (m). "
-                      "This is expected during calibration.",
-                       joint_state_.gripper_pos, robot_config_.gripper_width);
-        // enter_emergency_state_();
+        double gripper_width_tolerance = robot_config_.gripper_width * 0.02; // 2% of gripper width
+
+        if (joint_state_.gripper_pos < -gripper_width_tolerance ||
+            joint_state_.gripper_pos > robot_config_.gripper_width + gripper_width_tolerance)
+        {
+            logger_->warn("Gripper position out of range: got {:.3f} but should be in 0~{:.3f} (m). "
+                          "This is expected during calibration.",
+                           joint_state_.gripper_pos, robot_config_.gripper_width);
+            // enter_emergency_state_();
+        }
     }
 }
 
@@ -386,7 +389,7 @@ void Arx5ControllerBase::over_current_protection_()
             break;
         }
     }
-    if (std::abs(joint_state_.gripper_torque) > robot_config_.gripper_torque_max)
+    if (robot_config_.has_gripper() && std::abs(joint_state_.gripper_torque) > robot_config_.gripper_torque_max)
     {
         over_current = true;
         logger_->error("Over current detected once on gripper, current: {:.3f}", joint_state_.gripper_torque);
@@ -462,13 +465,25 @@ void Arx5ControllerBase::update_joint_state_()
         }
     }
 
-    joint_state_.gripper_pos = motor_msg[robot_config_.gripper_motor_id].angle_actual_rad / 
-                               robot_config_.gripper_open_readout * robot_config_.gripper_width;
-    joint_state_.gripper_vel = motor_msg[robot_config_.gripper_motor_id].speed_actual_rad / 
-                               robot_config_.gripper_open_readout * robot_config_.gripper_width;
+    if (robot_config_.has_gripper())
+    {
+        joint_state_.gripper_pos = motor_msg[robot_config_.gripper_motor_id].angle_actual_rad /
+                                  robot_config_.gripper_open_readout * robot_config_.gripper_width;
+        joint_state_.gripper_vel = motor_msg[robot_config_.gripper_motor_id].speed_actual_rad /
+                                  robot_config_.gripper_open_readout * robot_config_.gripper_width;
 
-    joint_state_.gripper_torque =
-        motor_msg[robot_config_.gripper_motor_id].current_actual_float * torque_constant_DM_J4310; // TODO: check if this is correct
+        joint_state_.gripper_torque =
+            motor_msg[robot_config_.gripper_motor_id].current_actual_float * torque_constant_DM_J4310; // TODO: check if this is correct
+    }
+    else
+    {
+        // Nothing is wired to gripper_motor_id, so that CAN slot holds nothing
+        // meaningful. Report a well-defined closed gripper rather than whatever
+        // stale message happens to sit there.
+        joint_state_.gripper_pos = 0.0;
+        joint_state_.gripper_vel = 0.0;
+        joint_state_.gripper_torque = 0.0;
+    }
     joint_state_.timestamp = get_timestamp();
 }
 
@@ -533,7 +548,7 @@ void Arx5ControllerBase::update_output_cmd_()
         }
 
         // Gripper pos clipping
-        if (gain_.gripper_kp > 0)
+        if (robot_config_.has_gripper() && gain_.gripper_kp > 0)
         {
             double gripper_delta_pos = output_joint_cmd_.gripper_pos - prev_output_cmd.gripper_pos;
             if (std::abs(gripper_delta_pos) / dt > robot_config_.gripper_vel_max)
@@ -547,41 +562,57 @@ void Arx5ControllerBase::update_output_cmd_()
                 output_joint_cmd_.gripper_pos = new_gripper_pos;
             }
         }
-        else
+        else if (robot_config_.has_gripper())
         {
             output_joint_cmd_.gripper_pos = joint_state_.gripper_pos;
         }
     }
 
-    // Gripper pos clipping
-    if (output_joint_cmd_.gripper_pos < 0)
+    if (!robot_config_.has_gripper())
     {
-        if (output_joint_cmd_.gripper_pos < -robot_config_.gripper_width * 0.02)
-            logger_->debug("Gripper pos cmd clipped from {:.3f} to min: {:.3f}", output_joint_cmd_.gripper_pos, 0.0);
-        output_joint_cmd_.gripper_pos = 0;
+        // No gripper motor: pin the command channels at zero so nothing downstream
+        // can carry a non-zero gripper value into a CAN frame.
+        output_joint_cmd_.gripper_pos = 0.0;
+        output_joint_cmd_.gripper_vel = 0.0;
+        output_joint_cmd_.gripper_torque = 0.0;
     }
-    else if (output_joint_cmd_.gripper_pos > robot_config_.gripper_width)
+
+    // Gripper pos clipping. Skipped without a gripper: gripper_width describes a
+    // motor that is not on the bus, and gripper_pos is pinned to 0 above.
+    if (robot_config_.has_gripper())
     {
-        double clipping_threshold = robot_config_.gripper_width * 0.02; // 2% of gripper width
-        if (output_joint_cmd_.gripper_pos > robot_config_.gripper_width + clipping_threshold)
-            logger_->debug("Gripper pos cmd clipped from {:.3f} to max: {:.3f}", output_joint_cmd_.gripper_pos,
-                           robot_config_.gripper_width);
-        output_joint_cmd_.gripper_pos = robot_config_.gripper_width;
-    }
-    if (std::abs(joint_state_.gripper_torque) > robot_config_.gripper_torque_max / 2)
-    {
-        double sign = joint_state_.gripper_torque > 0 ? 1 : -1; // -1 for closing blocked, 1 for opening blocked
-        double delta_pos =
-            output_joint_cmd_.gripper_pos - prev_output_cmd.gripper_pos; // negative for closing, positive for opening
-        if (delta_pos * sign > 0)
+        if (output_joint_cmd_.gripper_pos < 0)
         {
-            if (prev_gripper_updated_)
-                logger_->warn("Gripper torque is too large, gripper pos cmd is not updated");
-            output_joint_cmd_.gripper_pos = prev_output_cmd.gripper_pos;
-            prev_gripper_updated_ = false;
+            if (output_joint_cmd_.gripper_pos < -robot_config_.gripper_width * 0.02)
+                logger_->debug("Gripper pos cmd clipped from {:.3f} to min: {:.3f}", output_joint_cmd_.gripper_pos,
+                               0.0);
+            output_joint_cmd_.gripper_pos = 0;
         }
-        else
-            prev_gripper_updated_ = true;
+        else if (output_joint_cmd_.gripper_pos > robot_config_.gripper_width)
+        {
+            double clipping_threshold = robot_config_.gripper_width * 0.02; // 2% of gripper width
+            if (output_joint_cmd_.gripper_pos > robot_config_.gripper_width + clipping_threshold)
+                logger_->debug("Gripper pos cmd clipped from {:.3f} to max: {:.3f}", output_joint_cmd_.gripper_pos,
+                               robot_config_.gripper_width);
+            output_joint_cmd_.gripper_pos = robot_config_.gripper_width;
+        }
+        // Stall suppression: hold the command when the gripper is pushing against
+        // something in the direction it is moving.
+        if (std::abs(joint_state_.gripper_torque) > robot_config_.gripper_torque_max / 2)
+        {
+            double sign = joint_state_.gripper_torque > 0 ? 1 : -1; // -1 for closing blocked, 1 for opening blocked
+            double delta_pos = output_joint_cmd_.gripper_pos -
+                               prev_output_cmd.gripper_pos; // negative for closing, positive for opening
+            if (delta_pos * sign > 0)
+            {
+                if (prev_gripper_updated_)
+                    logger_->warn("Gripper torque is too large, gripper pos cmd is not updated");
+                output_joint_cmd_.gripper_pos = prev_output_cmd.gripper_pos;
+                prev_gripper_updated_ = false;
+            }
+            else
+                prev_gripper_updated_ = true;
+        }
     }
 
     // Torque clipping
@@ -601,17 +632,20 @@ void Arx5ControllerBase::update_output_cmd_()
         }
     }
     // Gripper torque clipping
-    if (output_joint_cmd_.gripper_torque > robot_config_.gripper_torque_max)
+    if (robot_config_.has_gripper())
     {
-        logger_->debug("Gripper torque cmd clipped from {:.3f} to max {:.3f}", output_joint_cmd_.gripper_torque,
-                       robot_config_.gripper_torque_max);
-        output_joint_cmd_.gripper_torque = robot_config_.gripper_torque_max;
-    }
-    else if (output_joint_cmd_.gripper_torque < -robot_config_.gripper_torque_max)
-    {
-        logger_->debug("Gripper torque cmd clipped from {:.3f} to min {:.3f}", output_joint_cmd_.gripper_torque,
-                       -robot_config_.gripper_torque_max);
-        output_joint_cmd_.gripper_torque = -robot_config_.gripper_torque_max;
+        if (output_joint_cmd_.gripper_torque > robot_config_.gripper_torque_max)
+        {
+            logger_->debug("Gripper torque cmd clipped from {:.3f} to max {:.3f}", output_joint_cmd_.gripper_torque,
+                           robot_config_.gripper_torque_max);
+            output_joint_cmd_.gripper_torque = robot_config_.gripper_torque_max;
+        }
+        else if (output_joint_cmd_.gripper_torque < -robot_config_.gripper_torque_max)
+        {
+            logger_->debug("Gripper torque cmd clipped from {:.3f} to min {:.3f}", output_joint_cmd_.gripper_torque,
+                           -robot_config_.gripper_torque_max);
+            output_joint_cmd_.gripper_torque = -robot_config_.gripper_torque_max;
+        }
     }
 }
 
