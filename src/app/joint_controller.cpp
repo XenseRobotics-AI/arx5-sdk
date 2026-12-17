@@ -88,6 +88,11 @@ void Arx5JointController::send_recv_once()
 
 void Arx5JointController::calibrate_gripper()
 {
+    if (!robot_config_.has_gripper())
+    {
+        logger_->error("Cannot calibrate gripper: gripper_motor_type is NONE.");
+        return;
+    }
     bool prev_running = background_send_recv_running_;
     background_send_recv_running_ = false;
     sleep_us(1000);
